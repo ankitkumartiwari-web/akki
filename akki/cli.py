@@ -38,6 +38,7 @@ from .permissions import ask_confirmation
 from .registry import ToolRegistry
 from .router import route
 from .secrets import SecretError, SecretsStore
+from .settings_actions import apply_settings_request
 from .shortcut import install_desktop_widget_shortcut
 from .storage import Storage, make_cache_key
 from .tray import TrayError, TrayIcon, tray_supported
@@ -297,13 +298,15 @@ def detect_mode_change(text: str) -> str | None:
     return MODE_ALIASES.get(word, "toggle")
 
 
-def handle(    text: str,
+def handle(
+    text: str,
     config: Config,
     registry: ToolRegistry,
     conversation: Conversation | None = None,
     storage: Storage | None = None,
     *,
     confirm: Callable[[str], bool] | None = None,
+    config_file: Path | None = None,
 ) -> ToolResult:
     conversation = conversation if conversation is not None else Conversation()
     confirm_action = confirm or (lambda prompt: ask_confirmation(prompt))
@@ -316,12 +319,24 @@ def handle(    text: str,
                 else "nsfw"
             )
         config.profile = mode_request
-        save_config(config)
+        save_config(config, config_file)
         message = f"Mode set to {mode_request}."
         logger.info("mode changed via voice profile=%s", mode_request)
         conversation.add("user", text)
         conversation.add("assistant", message)
         return ToolResult.success(message, data={"reply": True})
+    settings_result = apply_settings_request(
+        text, config, config_file=config_file
+    )
+    if settings_result is not None:
+        logger.info(
+            "setting changed via voice name=%s value=%r",
+            settings_result.data.get("setting"),
+            settings_result.data.get("value"),
+        )
+        conversation.add("user", text)
+        conversation.add("assistant", settings_result.message)
+        return settings_result
     reminder = parse_reminder(text)
     if reminder is not None:
         if storage is None:
@@ -590,8 +605,16 @@ def respond(
     registry: ToolRegistry,
     conversation: Conversation,
     storage: Storage | None,
+    config_file: Path | None = None,
 ) -> ToolResult:
-    result = handle(text, config, registry, conversation, storage)
+    result = handle(
+        text,
+        config,
+        registry,
+        conversation,
+        storage,
+        config_file=config_file,
+    )
     print(describe(result))
     if config.voice.auto_speak:
         speak_result(result, config)
@@ -688,6 +711,8 @@ def print_help() -> None:
     print("  :voice batman             deep Piper neural Batman-style voice")
     print("  :voice pitch <-50..50>    lower or raise voice pitch")
     print("  :voice list                list installed Windows voices")
+    print("  set your volume to 70      adjust AKKI settings in natural language")
+    print("  speak faster / hide bubble voice, speed, pitch, STT, wake, hotkey, bubble")
     print("  :clear                     clear conversation context")
     print("  :db                        show the database path")
     print("  :config                    show the config path")
@@ -702,8 +727,11 @@ def run_once(
     storage: Storage | None = None,
     *,
     speak_reply: bool = False,
+    config_file: Path | None = None,
 ) -> int:
-    result = handle(text, config, registry, storage=storage)
+    result = handle(
+        text, config, registry, storage=storage, config_file=config_file
+    )
     print(describe(result))
     if speak_reply:
         speak_result(result, config)
@@ -763,13 +791,16 @@ def repl(
     def respond_visible(text: str) -> None:
         indicator.show("thinking", sound=False)
         try:
-            respond(
+            result = respond(
                 text,
                 config=config,
                 registry=registry,
                 conversation=conversation,
                 storage=storage,
+                config_file=config_file,
             )
+            if result.ok:
+                apply_runtime_setting(result.data)
         finally:
             indicator.hide()
 
@@ -1096,6 +1127,43 @@ def repl(
         if announce:
             print(f"wake on: {listener.phrase} (detect before capture)")
 
+    def apply_runtime_setting(data: dict[str, object]) -> None:
+        setting = str(data.get("setting") or "")
+        if setting in {
+            "voice.wake_enabled",
+            "voice.wake_word",
+            "voice.stt_model",
+            "voice.stt_language",
+        }:
+            if setting == "voice.wake_enabled":
+                enabled = bool(data.get("value"))
+                if enabled:
+                    start_wake(announce=False)
+                else:
+                    stop_wake()
+                    config.voice.wake_enabled = False
+                    persist()
+                return
+            listener = wake_state.get("listener")
+            if isinstance(listener, WakeWordListener) and listener.active:
+                stop_wake()
+                start_wake(announce=False)
+            return
+        if setting in {"voice.hotkey_enabled", "voice.hotkey"}:
+            if setting == "voice.hotkey_enabled":
+                enabled = bool(data.get("value"))
+                if enabled:
+                    start_hotkey(announce=False)
+                else:
+                    stop_hotkey()
+                    config.voice.hotkey_enabled = False
+                    persist()
+                return
+            listener = hotkey_state.get("listener")
+            if isinstance(listener, HotkeyListener) and listener.active:
+                stop_hotkey()
+                start_hotkey(announce=False)
+
     def web_status() -> dict[str, object]:
         _, model, _ = resolve_endpoint(config.llm)
         return {
@@ -1127,7 +1195,10 @@ def repl(
                     web_conversation,
                     local_storage,
                     confirm=lambda _: False,
+                    config_file=config_file,
                 )
+            if result.ok:
+                apply_runtime_setting(result.data)
             return {
                 "ok": result.ok,
                 "verified": result.verified,
@@ -1697,6 +1768,7 @@ def repl(
                 registry,
                 conversation,
                 storage,
+                config_file,
             )
             continue
         if text == ":hotkey":
@@ -2429,6 +2501,7 @@ def main(argv: list[str] | None = None) -> int:
                 registry,
                 storage,
                 speak_reply=args.speak,
+                config_file=args.config,
             )
         return repl(
             config,

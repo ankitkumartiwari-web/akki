@@ -86,6 +86,31 @@ The Edge engine needs internet access and `ffplay`; if it fails, AKKI falls back
 to Piper. The `nsfw` content mode automatically uses
 `en-IN-NeerjaExpressiveNeural`.
 
+### Change settings in natural language
+
+You can ask AKKI to change its own voice, recognition, wake, hotkey, and bubble
+settings without opening the panel:
+
+```text
+set your voice volume to 70
+speak faster
+lower your pitch by 10
+turn off voice replies
+change your voice to Hindi
+use a female voice
+understand Hindi
+switch to automatic detection
+use base model for listening
+set the wake word to hey jarvis
+change the hotkey to alt+space
+hide the listening bubble
+reset your voice settings
+```
+
+Voice, recognition, and bubble changes apply immediately. Wake-word and hotkey
+changes are saved and applied live in the interactive console; other clients
+pick them up on restart.
+
 ### Push to talk
 
 ```text
