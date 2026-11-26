@@ -40,6 +40,14 @@ from .router import route
 from .secrets import SecretError, SecretsStore
 from .settings_actions import apply_settings_request
 from .shortcut import install_desktop_widget_shortcut
+from .single_instance import acquire_single_instance
+from .startup import (
+    StartupError,
+    install_startup,
+    startup_installed,
+    startup_supported,
+    uninstall_startup,
+)
 from .storage import Storage, make_cache_key
 from .tray import TrayError, TrayIcon, tray_supported
 from .webui import WebUI, WebUIError
@@ -649,6 +657,8 @@ def print_help() -> None:
     print("  :widget                      open the desktop access widget")
     print("  :widget on|off             start or stop it and set autostart")
     print("  :shortcut                   create the desktop widget shortcut")
+    print("  :startup                    show Windows login startup state")
+    print("  :startup on|off             start or stop AKKI at Windows login")
     print("  :mode [sovereign|nsfw|guarded] show or change the content mode")
     print("  say \"akki change\"          toggle between sovereign and nsfw mode")
     print("  :llm                       show the cloud fallback provider")
@@ -831,7 +841,9 @@ def repl(
             print("tray support needs pystray and pillow: pip install -e .[desktop]")
             return False
         tray = TrayIcon(
-            open_settings_panel, on_widget=open_desktop_widget
+            open_settings_panel,
+            on_widget=open_desktop_widget,
+            on_quit=lambda: pending.put(":quit"),
         )
         try:
             tray.start()
@@ -921,6 +933,7 @@ def repl(
                     speaker_info = speaker.identify_speaker(storage, audio_path)
                 except Exception as exc:
                     logger.warning("speaker identification failed: %s", exc)
+            hotkey_state["capture"] = None
             pending.put(transcript)
             logger.info("hotkey transcript=%r", transcript)
             if speaker_info is not None:
@@ -1624,6 +1637,29 @@ def repl(
         if text.startswith(":shortcut"):
             result = install_desktop_widget_shortcut()
             print(result.message)
+            continue
+        if text == ":startup" or text.startswith(":startup "):
+            if not startup_supported():
+                print("startup is only supported on Windows")
+                continue
+            requested = text[len(":startup") :].strip().lower()
+            if not requested:
+                state = "on" if startup_installed() else "off"
+                print(f"startup: {state}")
+                continue
+            if requested == "on":
+                try:
+                    path = install_startup()
+                except StartupError as exc:
+                    print(f"startup: {exc}")
+                else:
+                    print(f"startup on: {path}")
+                continue
+            if requested == "off":
+                removed = uninstall_startup()
+                print("startup off" if removed else "startup was not on")
+                continue
+            print("usage: :startup on|off")
             continue
         if text == ":mode" or text.startswith(":mode "):
             requested = text[len(":mode") :].strip().lower()
@@ -2436,11 +2472,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--widget", action="store_true", help="open the desktop access widget with the REPL")
     parser.add_argument("--widget-only", action="store_true", help="run only the desktop access widget")
     parser.add_argument(
+        "--install-startup",
+        action="store_true",
+        help="start AKKI automatically at Windows login",
+    )
+    parser.add_argument(
+        "--remove-startup",
+        action="store_true",
+        help="stop AKKI from starting automatically at Windows login",
+    )
+    parser.add_argument(
         "--headless",
         action="store_true",
         help="run hotkey and wake listeners without the console",
     )
     args = parser.parse_args(argv)
+
+    if args.install_startup or args.remove_startup:
+        try:
+            if args.remove_startup:
+                removed = uninstall_startup()
+                print("startup off" if removed else "startup was not on")
+            else:
+                path = install_startup()
+                print(f"startup on: {path}")
+        except StartupError as exc:
+            print(f"startup: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    needs_instance = not (
+        args.command or args.tools or args.install_startup or args.remove_startup
+    )
+    if needs_instance and not acquire_single_instance():
+        print("AKKI is already running", file=sys.stderr)
+        return 0
 
     try:
         logfile = configure_logging()

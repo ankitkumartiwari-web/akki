@@ -8,6 +8,7 @@ import queue
 import struct
 import tempfile
 import threading
+import time
 import wave
 from collections.abc import Callable
 from functools import lru_cache
@@ -21,6 +22,7 @@ ORB_DISPLAY_SIZE = 72
 ORB_RENDER_SIZE = 384
 ORB_FRAME_COUNT = 48
 ORB_FRAME_MS = 50
+MIN_LISTEN_VISIBLE = 1.5
 HALO_BACKGROUND = (5, 8, 24)
 ORB_PARTICLE_COUNT = 3600
 BUBBLE_MARGIN = 24
@@ -550,8 +552,14 @@ class ListeningIndicator:
         self._pil_frames: list[Any] | None = None
         self._frames_ready = threading.Event()
         self._warm_thread: threading.Thread | None = None
+        self._shown_at: float | None = None
+        self._min_visible = 0.0
+        self._hide_after_id: object | None = None
+        self._stopping = threading.Event()
 
     def warm_up(self) -> None:
+        if not self._enabled():
+            return
         if self._pil_frames is not None:
             return
         if self._warm_thread is not None and self._warm_thread.is_alive():
@@ -572,6 +580,7 @@ class ListeningIndicator:
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        self._stopping.clear()
         self._thread = threading.Thread(
             target=self._run, name="akki-listening-bubble", daemon=True
         )
@@ -591,9 +600,14 @@ class ListeningIndicator:
         self._queue.put(("hide", ""))
 
     def stop(self) -> None:
-        if self._thread is None or not self._thread.is_alive():
+        self._stopping.set()
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            return
+        if thread is threading.current_thread():
             return
         self._queue.put(("stop", ""))
+        thread.join(timeout=3.0)
 
     def _run(self) -> None:
         try:
@@ -603,10 +617,15 @@ class ListeningIndicator:
             logger.warning("listening bubble unavailable: %s", exc)
             return
 
+        if self._stopping.is_set():
+            return
         try:
             root = tk.Tk()
         except Exception:
             logger.exception("could not create listening bubble window")
+            return
+        if self._stopping.is_set():
+            root.destroy()
             return
         logger.info("listening bubble window created")
         root.overrideredirect(True)
@@ -632,17 +651,31 @@ class ListeningIndicator:
         resample = getattr(Image, "Resampling", Image).LANCZOS
         if self._pil_frames is None:
             self.warm_up()
-        if not self._frames_ready.wait(timeout=20.0):
-            logger.warning("orb frames not ready after 20s")
+        deadline = time.monotonic() + 20.0
+        while not self._frames_ready.wait(timeout=0.1):
+            if self._stopping.is_set():
+                root.destroy()
+                return
+            if time.monotonic() >= deadline:
+                logger.warning("orb frames not ready after 20s")
+                break
         pil_frames = self._pil_frames
         if not pil_frames:
             logger.error("orb frames unavailable; listening bubble disabled")
+            root.destroy()
             return
         logger.info("listening bubble frames ready=%d", len(pil_frames))
-        frames = [
-            _resize_orb_frame(frame, ORB_DISPLAY_SIZE, resample)
-            for frame in pil_frames
-        ]
+        frames = []
+        for frame in pil_frames:
+            if self._stopping.is_set():
+                root.destroy()
+                return
+            frames.append(
+                _resize_orb_frame(frame, ORB_DISPLAY_SIZE, resample)
+            )
+        if self._stopping.is_set():
+            root.destroy()
+            return
         self._frames = [ImageTk.PhotoImage(frame) for frame in frames]
         self._image_id = canvas.create_image(
             ORB_DISPLAY_SIZE / 2,
@@ -661,18 +694,27 @@ class ListeningIndicator:
             return
         try:
             while True:
-                command, _text = self._queue.get_nowait()
+                command, text = self._queue.get_nowait()
                 if command == "show":
+                    if self._hide_after_id is not None:
+                        root.after_cancel(self._hide_after_id)
+                        self._hide_after_id = None
                     self._frame_index = 0
                     self._visible = True
+                    self._shown_at = time.monotonic()
+                    self._min_visible = (
+                        MIN_LISTEN_VISIBLE if text == "listening" else 0.0
+                    )
                     root.deiconify()
                     root.lift()
                     root.attributes("-topmost", True)
                     logger.info("listening bubble shown")
                 elif command == "hide":
-                    self._visible = False
-                    root.withdraw()
+                    self._request_hide(root)
                 elif command == "stop":
+                    if self._hide_after_id is not None:
+                        root.after_cancel(self._hide_after_id)
+                        self._hide_after_id = None
                     root.destroy()
                     self._root = None
                     return
@@ -681,6 +723,35 @@ class ListeningIndicator:
         if self._visible:
             self._animate()
         root.after(ORB_FRAME_MS, self._poll)
+
+    def _request_hide(self, root: object) -> None:
+        if self._hide_after_id is not None:
+            return
+        elapsed = 0.0
+        if self._shown_at is not None:
+            elapsed = time.monotonic() - self._shown_at
+        delay = max(0.0, self._min_visible - elapsed)
+        logger.debug(
+            "listening bubble hide requested elapsed=%.2f delay=%.2f",
+            elapsed,
+            delay,
+        )
+        if delay > 0:
+            self._hide_after_id = root.after(
+                max(1, int(delay * 1000)), self._finish_hide
+            )
+            return
+        self._finish_hide()
+
+    def _finish_hide(self) -> None:
+        root = self._root
+        self._hide_after_id = None
+        self._shown_at = None
+        if root is None:
+            return
+        logger.debug("listening bubble hidden")
+        self._visible = False
+        root.withdraw()
 
     def _animate(self) -> None:
         canvas = self._canvas

@@ -153,9 +153,9 @@ class IndicatorTests(unittest.TestCase):
         canvas.coords.assert_not_called()
         self.assertEqual(canvas.itemconfigure.call_count, indicator.ORB_FRAME_COUNT)
 
-    def test_warm_up_builds_frames_once(self) -> None:
+    def test_warm_up_builds_frames_once_without_starting_bubble(self) -> None:
         listening = indicator.ListeningIndicator()
-        with mock.patch(
+        with mock.patch.object(listening, "start") as start, mock.patch(
             "akki.indicator.build_orb_frames", return_value=["frame"]
         ) as build:
             listening.warm_up()
@@ -163,6 +163,14 @@ class IndicatorTests(unittest.TestCase):
             listening.warm_up()
         build.assert_called_once()
         self.assertEqual(listening._pil_frames, ["frame"])
+        start.assert_not_called()
+
+    def test_warm_up_does_nothing_when_bubble_is_disabled(self) -> None:
+        listening = indicator.ListeningIndicator(enabled=lambda: False)
+        with mock.patch.object(listening, "start") as start:
+            listening.warm_up()
+        start.assert_not_called()
+        self.assertIsNone(listening._warm_thread)
 
     def test_show_plays_sound_and_starts_bubble_when_enabled(self) -> None:
         listening = indicator.ListeningIndicator(enabled=lambda: True)
@@ -190,3 +198,65 @@ class IndicatorTests(unittest.TestCase):
             listening.show()
         start.assert_not_called()
         play.assert_not_called()
+
+    def test_listening_bubble_stays_visible_for_minimum_time(self) -> None:
+        listening = indicator.ListeningIndicator()
+        root = mock.Mock()
+        listening._root = root
+        listening._canvas = mock.Mock()
+        listening._frames = [object()]
+        listening._image_id = "halo"
+
+        with mock.patch("akki.indicator.time.monotonic", return_value=100.0):
+            listening._queue.put(("show", "listening"))
+            listening._poll()
+        root.deiconify.assert_called_once()
+
+        with mock.patch("akki.indicator.time.monotonic", return_value=100.2):
+            listening._queue.put(("hide", ""))
+            listening._poll()
+        root.withdraw.assert_not_called()
+        hide_jobs = [
+            call
+            for call in root.after.call_args_list
+            if call.args[1] == listening._finish_hide
+        ]
+        self.assertEqual(len(hide_jobs), 1)
+        self.assertGreater(hide_jobs[0].args[0], 0)
+
+        listening._finish_hide()
+        root.withdraw.assert_called_once()
+        self.assertFalse(listening._visible)
+
+    def test_stop_joins_the_bubble_thread(self) -> None:
+        listening = indicator.ListeningIndicator()
+        thread = mock.Mock()
+        thread.is_alive.return_value = True
+        listening._thread = thread
+        with mock.patch(
+            "akki.indicator.threading.current_thread", return_value=object()
+        ):
+            listening.stop()
+        self.assertTrue(listening._stopping.is_set())
+        thread.join.assert_called_once()
+
+    def test_showing_thinking_bubble_cancels_pending_listen_hide(self) -> None:
+        listening = indicator.ListeningIndicator()
+        root = mock.Mock()
+        listening._root = root
+        listening._canvas = mock.Mock()
+        listening._frames = [object()]
+        listening._image_id = "halo"
+
+        with mock.patch("akki.indicator.time.monotonic", return_value=100.0):
+            listening._queue.put(("show", "listening"))
+            listening._poll()
+            listening._queue.put(("hide", ""))
+            listening._poll()
+        job = listening._hide_after_id
+
+        listening._queue.put(("show", "thinking"))
+        listening._poll()
+        root.after_cancel.assert_called_once_with(job)
+        self.assertIsNone(listening._hide_after_id)
+        self.assertEqual(listening._min_visible, 0.0)

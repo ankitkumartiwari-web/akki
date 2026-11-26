@@ -306,8 +306,17 @@ akki --tray --widget
 :widget                    open the compact desktop access widget
 :widget on|off             start/stop it and set autostart
 :shortcut                  create the desktop widget shortcut
+:startup                   show Windows login startup state
+:startup on|off            start or stop AKKI at Windows login
 :tray                      show the tray state
 :tray on|off               start or stop the tray icon
+```
+
+Start AKKI hidden at Windows login so the hotkey and wake word stay available:
+
+```powershell
+akki --install-startup
+akki --remove-startup
 ```
 
 Create a desktop shortcut for the widget:

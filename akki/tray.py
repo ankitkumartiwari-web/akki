@@ -65,7 +65,10 @@ class TrayIcon:
                 )
             )
         items.append(
-            pystray.MenuItem("Quit tray", lambda icon, item: self._quit())
+            pystray.MenuItem(
+                "Quit AKKI" if self.on_quit is not None else "Quit tray",
+                lambda icon, item: self._quit(),
+            )
         )
         menu = pystray.Menu(*items)
         icon = pystray.Icon("akki", image, self.title, menu)
